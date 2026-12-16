@@ -1,0 +1,593 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>P1 Port Viewer</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font: 15px system-ui, sans-serif;
+      background: #101820;
+      color: #e7eef4;
+    }
+    * { box-sizing: border-box; }
+    body { max-width: 1540px; margin: auto; padding: 24px clamp(14px, 3vw, 42px); }
+    header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 24px; }
+    h1 { margin: 0; font-size: 30px; }
+    h2 { margin: 0 0 12px; font-size: 16px; }
+    p { margin: 8px 0; }
+    article, aside {
+      min-width: 0;
+      padding: 16px;
+      background: #17232e;
+      border: 1px solid #30424f;
+      border-radius: 12px;
+    }
+    .lower {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 285px;
+      gap: 14px;
+      margin-top: 14px;
+    }
+    aside { align-self: start; }
+    .columns { display: flex; flex-wrap: wrap; gap: 0 24px; }
+    .plot { position: relative; }
+    canvas { display: block; width: 100%; height: 245px; }
+    #detail { height: 300px; }
+    #selection {
+      position: absolute;
+      background: rgb(112 225 196 / 18%);
+      border: 1px solid #70e1c4;
+      border-radius: 3px;
+      cursor: grab;
+      touch-action: none;
+      user-select: none;
+    }
+    #selection.fixed { cursor: default; }
+    #selection.dragging { cursor: grabbing; }
+    #status, #rangeStatus, #zone, #peakTime { color: #b7c8d6; }
+    #status, #peakTime { overflow-wrap: anywhere; }
+    #peak { color: #70e1c4; font-size: 27px; font-weight: 700; }
+    label { display: block; margin: 12px 0; }
+    input, select, button { font: inherit; }
+    input[type="datetime-local"], select, button {
+      padding: 7px;
+      background: #101820;
+      color: inherit;
+      border: 1px solid #526779;
+      border-radius: 6px;
+    }
+    input[type="datetime-local"] { display: block; width: 100%; margin-top: 5px; }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+    button { cursor: pointer; }
+    button[type="submit"] { background: #70e1c4; color: #10251f; font-weight: 650; }
+    :focus-visible { outline: 2px solid #70e1c4; outline-offset: 3px; }
+    hr { border: 0; border-top: 1px solid #30424f; margin: 20px 0; }
+    [hidden] { display: none !important; }
+    @media (max-width: 770px) {
+      .lower { grid-template-columns: 1fr; }
+      aside { grid-row: 1; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>P1 Port Viewer</h1>
+    <label>Open CSV <input id="file" type="file" accept=".csv,text/csv"></label>
+  </header>
+  <p id="status" role="status">Choose a CSV with timestamps and numeric readings.</p>
+  <div class="columns">
+    <label id="timeColumnControl" hidden>
+      Timestamp column <select id="timeColumn"></select>
+    </label>
+    <label id="dataColumnControl" hidden>
+      Data column <select id="dataColumn"></select>
+    </label>
+  </div>
+
+  <main id="viewer" hidden>
+    <article>
+      <h2 id="overviewTitle">Full history</h2>
+      <div class="plot">
+        <canvas id="overview" role="img" aria-labelledby="overviewTitle"></canvas>
+        <div id="selection" title="Drag to move the close-up interval" hidden></div>
+      </div>
+    </article>
+    <div class="lower">
+      <article>
+        <h2 id="detailTitle">Close-up</h2>
+        <canvas id="detail" role="img" aria-labelledby="detailTitle"></canvas>
+        <p id="rangeStatus" role="status"></p>
+      </article>
+      <aside>
+        <h2>Close-up interval</h2>
+        <p id="zone"></p>
+        <form id="rangeForm">
+          <label>Start <input id="start" type="datetime-local" step="0.001" required></label>
+          <label>End <input id="end" type="datetime-local" step="0.001" required></label>
+          <div class="actions">
+            <button type="submit">Apply interval</button>
+            <button id="reset" type="button">Full history</button>
+          </div>
+        </form>
+        <hr>
+        <h2>Maximum over full history</h2>
+        <p id="peak"></p>
+        <p id="peakTime"></p>
+      </aside>
+    </div>
+  </main>
+
+  <script>
+    'use strict';
+
+    const byId = id => document.getElementById(id);
+    const viewer = byId('viewer');
+    const overview = byId('overview');
+    const detail = byId('detail');
+    const highlight = byId('selection');
+    const timeColumn = byId('timeColumn');
+    const dataColumn = byId('dataColumn');
+    const startInput = byId('start');
+    const endInput = byId('end');
+    const day = 86_400_000;
+
+    const number = new Intl.NumberFormat(undefined, { maximumFractionDigits: 9 });
+    const dates = new Intl.DateTimeFormat(undefined, {
+      year: 'numeric', month: 'short', day: 'numeric'
+    });
+    const hours = new Intl.DateTimeFormat(undefined, {
+      month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit'
+    });
+    const exactTime = new Intl.DateTimeFormat(undefined, {
+      year: 'numeric', month: 'short', day: 'numeric',
+      hour: '2-digit', minute: '2-digit', second: '2-digit',
+      fractionalSecondDigits: 3, timeZoneName: 'short'
+    });
+
+    byId('zone').textContent =
+      Intl.DateTimeFormat().resolvedOptions().timeZone || 'Browser local time';
+
+    let rows = [];
+    let points = [];
+    let columns = [];
+    let numericColumns = [];
+    let fileName = '';
+    let fileVersion = 0;
+    let fullRange;
+    let fullExtent;
+    let interval;
+    let inputValues;
+    let overviewPlot;
+    let drag = null;
+
+    function parseCSV(raw, separator) {
+      const result = [];
+      let row = [];
+      let field = '';
+      let quoted = false;
+
+      function finishRow() {
+        row.push(field);
+        if (row.some(cell => cell.trim())) result.push(row);
+        row = [];
+        field = '';
+      }
+
+      for (let i = 0; i < raw.length; i++) {
+        const ch = raw[i];
+        if (ch === '"' && (quoted || field === '')) {
+          if (quoted && raw[i + 1] === '"') {
+            field += '"';
+            i++;
+          } else {
+            quoted = !quoted;
+          }
+        } else if (!quoted && ch === separator) {
+          row.push(field);
+          field = '';
+        } else if (!quoted && (ch === '\r' || ch === '\n')) {
+          finishRow();
+          if (ch === '\r' && raw[i + 1] === '\n') i++;
+        } else {
+          field += ch;
+        }
+      }
+
+      if (quoted) throw new Error('The CSV contains an unclosed quoted field.');
+      finishRow();
+      return result;
+    }
+
+    function parseTime(value) {
+      const text = value.trim();
+      if (/^\d{10}(?:\.\d+)?$/.test(text)) return Math.round(Number(text) * 1000);
+      if (/^\d{13}$/.test(text)) return Number(text);
+
+      const p1 = text.match(/^(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)([SW])$/i);
+      if (p1) {
+        const [, year, month, dayOfMonth, hour, minute, second, season] = p1;
+        const offset = season.toUpperCase() === 'S' ? '+02:00' : '+01:00';
+        return Date.parse(`20${year}-${month}-${dayOfMonth}T${hour}:${minute}:${second}${offset}`);
+      }
+
+      const normalized = text
+        .replace(/^(\d{4}-\d\d-\d\d) +/, '$1T')
+        .replace(/\s+(?=[+-]\d{2}:?\d{2}$)/, '');
+      return /\d:\d/.test(normalized) ? Date.parse(normalized) : NaN;
+    }
+
+    function parseNumber(value) {
+      const text = value.trim();
+      if (!/^[+-]?(?:\d+(?:[.,]\d*)?|[.,]\d+)(?:e[+-]?\d+)?$/i.test(text)) return NaN;
+      return Number(text.replace(',', '.'));
+    }
+
+    function isTimeHeader({ name }) {
+      return /^(timestamp|datetime|date_time|time_stamp|reading_time|time|ts|logged_utc)(?:[_ (].*)?$/i.test(name);
+    }
+
+    function formatInput(time) {
+      const d = new Date(time);
+      const pad = (n, width = 2) => String(n).padStart(width, '0');
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` +
+        `T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.` +
+        pad(d.getMilliseconds(), 3);
+    }
+
+    function findIndex(time, includeEquals = false) {
+      let low = 0;
+      let high = points.length;
+      while (low < high) {
+        const mid = Math.floor((low + high) / 2);
+        const pointTime = points[mid][0];
+        if (pointTime < time || (includeEquals && pointTime === time)) low = mid + 1;
+        else high = mid;
+      }
+      return low;
+    }
+
+    byId('file').addEventListener('change', async event => {
+      const file = event.target.files[0];
+      if (!file) return;
+
+      const version = ++fileVersion;
+      fileName = file.name;
+      viewer.hidden = true;
+      byId('timeColumnControl').hidden = true;
+      byId('dataColumnControl').hidden = true;
+      interval = undefined;
+      overviewPlot = undefined;
+      byId('status').textContent = `Reading ${fileName}…`;
+
+      try {
+        const raw = (await file.text()).replace(/^\uFEFF/, '');
+        if (version !== fileVersion) return;
+
+        const firstLine = raw.trimStart().split(/\r\n|\r|\n/, 1)[0];
+        const formats = [',', ';', '\t'].map(separator => ({
+          separator, width: parseCSV(firstLine, separator)[0]?.length ?? 0
+        }));
+        const format = formats.reduce((best, candidate) => candidate.width > best.width ? candidate : best);
+        if (format.width < 2) throw new Error('The CSV needs a timestamp and at least one data column.');
+
+        const [headers, ...data] = parseCSV(raw, format.separator);
+        rows = data;
+        columns = headers.map((header, index) => ({
+          name: header.trim() || `Column ${index + 1}`, index
+        }));
+
+        const sample = rows.slice(0, 100);
+        const hasTimes = ({ index }) => sample.some(row => Number.isFinite(parseTime(row[index] ?? '')));
+        const timestampColumns = columns.filter(column => isTimeHeader(column) && hasTimes(column));
+        const preferred = timestampColumns.find(({ name }) => name.toLowerCase() === 'timestamp')
+          ?? timestampColumns[0] ?? columns.find(hasTimes) ?? columns[0];
+        const isTimestamp = new Set(timestampColumns.map(({ index }) => index));
+        numericColumns = columns.filter(({ index }) => !isTimestamp.has(index) &&
+          rows.some(row => Number.isFinite(parseNumber(row[index] ?? ''))));
+
+        timeColumn.replaceChildren(...columns.map(({ name, index }) =>
+          new Option(name, String(index))
+        ));
+        timeColumn.value = String(preferred.index);
+        byId('timeColumnControl').hidden = false;
+        updateDataColumns();
+        loadReadings();
+      } catch (error) {
+        if (version === fileVersion) byId('status').textContent = error.message;
+      }
+    });
+
+    function updateDataColumns() {
+      const previous = dataColumn.value;
+      const available = numericColumns.filter(({ index }) => index !== Number(timeColumn.value));
+      const preferred = available.find(({ index }) => String(index) === previous)
+        ?? available.find(({ name }) => name.toLowerCase() === 'net_power_kw')
+        ?? available[0];
+      dataColumn.replaceChildren(...available.map(({ name, index }) =>
+        new Option(name, String(index))
+      ));
+      dataColumn.value = preferred ? String(preferred.index) : '';
+      byId('dataColumnControl').hidden = !preferred;
+    }
+
+    timeColumn.addEventListener('change', () => {
+      interval = undefined;
+      updateDataColumns();
+      loadReadings();
+    });
+    dataColumn.addEventListener('change', loadReadings);
+
+    function loadReadings() {
+      const timestampColumn = Number(timeColumn.value);
+      if (dataColumn.value === '') {
+        viewer.hidden = true;
+        byId('status').textContent = 'No numeric data columns available for this timestamp selection.';
+        return;
+      }
+
+      const column = columns[Number(dataColumn.value)];
+      const unit = column.name.match(/_(kW|kWh|W|Wh|A|V|Hz|var|VA|m3)$/)?.[1];
+      byId('overviewTitle').textContent = 'Full history · ' + column.name;
+      byId('detailTitle').textContent = 'Close-up · ' + column.name;
+      points = [];
+      let low = Infinity;
+      let high = -Infinity;
+      let peak = null;
+
+      for (const row of rows) {
+        const time = parseTime(row[timestampColumn] ?? '');
+        const value = parseNumber(row[column.index] ?? '');
+        if (!Number.isFinite(value) || !Number.isFinite(time)) continue;
+
+        points.push([time, value]);
+        low = Math.min(low, value);
+        high = Math.max(high, value);
+        if (!peak || value > peak[1] || (value === peak[1] && time < peak[0])) {
+          peak = [time, value];
+        }
+      }
+
+      viewer.hidden = !points.length;
+      if (!points.length) {
+        byId('status').textContent =
+          'No valid readings found for the selected timestamp and data columns.';
+        return;
+      }
+
+      points.sort((a, b) => a[0] - b[0]);
+      fullRange = [points[0][0], points[points.length - 1][0]];
+      fullExtent = [low, high];
+
+      const skipped = rows.length - points.length;
+      byId('status').textContent = `${fileName} · ${number.format(points.length)} readings` +
+        (skipped ? ` · ${number.format(skipped)} rows skipped` : '');
+      byId('peak').textContent = number.format(peak[1]) + (unit ? ' ' + unit : '');
+      byId('peakTime').textContent = exactTime.format(peak[0]);
+
+      const [first, last] = fullRange;
+      setIntervalRange(...(interval ?? [Math.max(first, last - day), last]));
+      renderOverview();
+    }
+
+    function setIntervalRange(start, end) {
+      interval = [start, end];
+      startInput.value = formatInput(start);
+      endInput.value = formatInput(end);
+      inputValues = [startInput.value, endInput.value];
+      renderDetail();
+      positionHighlight();
+    }
+
+    byId('rangeForm').addEventListener('submit', event => {
+      event.preventDefault();
+      const entered = [startInput.value, endInput.value];
+      // Preserve the original instant for an unchanged input during a clock change.
+      const [start, end] = entered.map((value, i) =>
+        value === inputValues[i] ? interval[i] : Date.parse(value)
+      );
+
+      if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) {
+        byId('rangeStatus').textContent = 'The end time must be at or after the start time.';
+        return;
+      }
+      setIntervalRange(start, end);
+    });
+
+    byId('reset').addEventListener('click', () => setIntervalRange(...fullRange));
+
+    function renderOverview() {
+      overviewPlot = drawChart(overview, fullRange, 0, points.length, fullExtent);
+      positionHighlight();
+    }
+
+    function renderDetail() {
+      const first = findIndex(interval[0]);
+      const last = findIndex(interval[1], true);
+      let low = Infinity;
+      let high = -Infinity;
+
+      for (let i = first; i < last; i++) {
+        low = Math.min(low, points[i][1]);
+        high = Math.max(high, points[i][1]);
+      }
+
+      drawChart(detail, interval, first, last, first < last ? [low, high] : fullExtent);
+      byId('rangeStatus').textContent = first < last
+        ? `${number.format(last - first)} ${last - first === 1 ? 'reading' : 'readings'} in this interval.`
+        : 'No readings in this interval.';
+    }
+
+    function positionHighlight() {
+      if (!overviewPlot || !interval) {
+        highlight.hidden = true;
+        return;
+      }
+
+      const { x, left, right, top, bottom } = overviewPlot;
+      const start = Math.max(left, x(interval[0]));
+      const end = Math.min(right, x(interval[1]));
+      if (end < start) {
+        highlight.hidden = true;
+        return;
+      }
+
+      const width = Math.min(right - left, Math.max(6, end - start));
+      highlight.style.left = `${Math.max(left, Math.min(start, right - width))}px`;
+      highlight.style.width = `${width}px`;
+      highlight.style.top = `${top}px`;
+      highlight.style.height = `${bottom - top}px`;
+      highlight.classList.toggle('fixed',
+        interval[1] - interval[0] >= fullRange[1] - fullRange[0]);
+      highlight.hidden = false;
+    }
+
+    highlight.addEventListener('pointerdown', event => {
+      if (!event.isPrimary || event.button !== 0 || !overviewPlot) return;
+      const [start, end] = interval;
+      const [first, last] = fullRange;
+      if (end - start >= last - first) return;
+
+      event.preventDefault();
+      drag = {
+        pointerId: event.pointerId,
+        clientX: event.clientX,
+        start,
+        end,
+        msPerPixel: overviewPlot.msPerPixel
+      };
+      highlight.setPointerCapture(event.pointerId);
+      highlight.classList.add('dragging');
+    });
+
+    function moveHighlight(event) {
+      if (!drag || event.pointerId !== drag.pointerId) return;
+
+      const delta = Math.round((event.clientX - drag.clientX) * drag.msPerPixel);
+      const shift = Math.max(fullRange[0] - drag.start,
+        Math.min(fullRange[1] - drag.end, delta));
+      const start = drag.start + shift;
+      const end = drag.end + shift;
+
+      if (start !== interval[0] || end !== interval[1]) setIntervalRange(start, end);
+    }
+
+    highlight.addEventListener('pointermove', moveHighlight);
+    highlight.addEventListener('pointerup', moveHighlight);
+    highlight.addEventListener('lostpointercapture', event => {
+      if (event.pointerId !== drag?.pointerId) return;
+      drag = null;
+      highlight.classList.remove('dragging');
+    });
+
+    function drawChart(canvas, range, first, last, extent) {
+      const width = canvas.clientWidth;
+      const height = canvas.clientHeight;
+      if (!width || !height) return null;
+
+      const scale = window.devicePixelRatio || 1;
+      canvas.width = Math.round(width * scale);
+      canvas.height = Math.round(height * scale);
+
+      const ctx = canvas.getContext('2d');
+      ctx.scale(scale, scale);
+      ctx.font = '12px system-ui';
+      ctx.textBaseline = 'middle';
+
+      let [low, high] = extent;
+      const padding = high === low
+        ? Math.max(Math.abs(high) * 0.1, 0.1)
+        : (high - low) * 0.05;
+      low -= padding;
+      high += padding;
+
+      const ticks = Array.from({ length: 5 }, (_, i) => high - i * (high - low) / 4);
+      const tickLabels = ticks.map(value => Number(value.toPrecision(4)).toString());
+      const left = Math.max(48, ...tickLabels.map(label => ctx.measureText(label).width + 12));
+      const right = width - 12;
+      const top = 14;
+      const bottom = height - 33;
+      const plotWidth = right - left;
+      if (plotWidth < 10) return null;
+
+      let [start, end] = range;
+      if (start === end) {
+        start -= 1000;
+        end += 1000;
+      }
+      const x = time => left + plotWidth * (time - start) / (end - start);
+      const y = power => bottom - (bottom - top) * (power - low) / (high - low);
+
+      ctx.fillStyle = '#b7c8d6';
+      ctx.strokeStyle = '#344854';
+      ctx.textAlign = 'right';
+      ticks.forEach((value, i) => {
+        const py = y(value);
+        ctx.fillText(tickLabels[i], left - 7, py);
+        ctx.beginPath();
+        ctx.moveTo(left, py);
+        ctx.lineTo(right, py);
+        ctx.stroke();
+      });
+
+      const formatter = end - start >= 3 * day ? dates : hours;
+      const labelCount = Math.max(2, Math.floor(plotWidth / 155) + 1);
+      for (let i = 0; i < labelCount; i++) {
+        const fraction = i / (labelCount - 1);
+        ctx.textAlign = i === 0 ? 'left' : i === labelCount - 1 ? 'right' : 'center';
+        ctx.fillText(formatter.format(start + fraction * (end - start)),
+          left + fraction * plotWidth, bottom + 19);
+      }
+
+      if (first < last) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(left - 2, top, plotWidth + 4, bottom - top);
+        ctx.clip();
+        ctx.strokeStyle = ctx.fillStyle = '#70e1c4';
+        ctx.lineWidth = 1.4;
+
+        if (last - first === 1) {
+          const [time, power] = points[first];
+          ctx.beginPath();
+          ctx.arc(x(time), y(power), 2.5, 0, 2 * Math.PI);
+          ctx.fill();
+        } else {
+          ctx.beginPath();
+          ctx.moveTo(x(points[first][0]), y(points[first][1]));
+          // Keep the first, last and extreme readings in each pixel column.
+          for (let i = first; i < last;) {
+            const pixel = Math.floor(x(points[i][0]));
+            let j = i + 1;
+            let lowest = i;
+            let highest = i;
+            for (; j < last && Math.floor(x(points[j][0])) === pixel; j++) {
+              if (points[j][1] < points[lowest][1]) lowest = j;
+              if (points[j][1] > points[highest][1]) highest = j;
+            }
+            const indices = [i, lowest, highest, j - 1].sort((a, b) => a - b);
+            for (const index of indices) {
+              const [time, power] = points[index];
+              ctx.lineTo(x(time), y(power));
+            }
+            i = j;
+          }
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      return { x, left, right, top, bottom, msPerPixel: (end - start) / plotWidth };
+    }
+
+    const resizeObserver = new ResizeObserver(() => {
+      if (viewer.hidden) return;
+      renderOverview();
+      renderDetail();
+    });
+    resizeObserver.observe(overview);
+    resizeObserver.observe(detail);
+  </script>
+</body>
+</html>
